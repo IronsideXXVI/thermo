@@ -120,11 +120,12 @@ All commands are `POST ...:executeCommand`:
    - Note: SDM accepts durations from `1s` to `43200s` (12 hours).
 
 ### 2.4 SDM Rate-Limit Hygiene & Sync Strategy
-Google allows, per account, **10 QPM** each for `devices.executeCommand` and `devices.get` and **5 QPM** for `devices.list`; and per thermostat, across every app, **5 commands a minute and 100 an hour** ([limits](https://developers.google.com/nest/device-access/project/limits)). Thermo MUST respect these limits by design. `outbox.rs` holds the rules, with no I/O or clock of its own:
+Google allows, per account, **10 QPM** each for `devices.executeCommand` and `devices.get` and **5 QPM** for `devices.list`; and per thermostat, across every app, **5 commands a minute and 100 an hour** ([limits](https://developers.google.com/nest/device-access/project/limits)). Thermo MUST respect these limits by design. `outbox.rs` holds the rules, with no I/O or clock of its own, and `limits.rs` the counts:
 - **Wanted vs. confirmed:** For each thermostat, keep what Google last confirmed and what the user has since asked for. The screen shows the latter at once. Only the difference is sent, so `70° → 75° → 72°` emits **1 API request** and ending back at `70°` emits none.
 - **Quiet window:** Send **1.5s** after the last change of any kind (temperature, mode, Eco, fan). While the knob is held, nothing is sent; if it stays still for 10s, the release is assumed lost.
 - **One command at a time per thermostat,** in an order it accepts: leave Eco, then mode, then temperature, then enter Eco, then fan. A target set just before leaving its mode is sent first.
 - **Budget:** At most **4 commands a minute and 90 an hour** per thermostat, and 8 a minute per account. Over budget, only the latest choice waits, and the header shows "Sending in 20s".
+- **Shared between processes:** The counts live in `$XDG_RUNTIME_DIR/thermo/limits.json`, readable only by the user and locked while in use, so the window and the commands draw on one allowance (`limits.rs`). It also holds the commands' last reading, and never a credential.
 - **Refusals (`429`) and lost connections:** Keep the change and retry after 15s, 30s, then every 60s, or later if Google asks. A change that can't be sent within **5 minutes** is dropped with a notice. Other errors drop the change and re-read the thermostat.
 - **Foreground-Only Adaptive Sync:**
   - Immediate fetch on app launch and on manual refresh (`R` key or refresh button).
@@ -199,10 +200,14 @@ thermo/
 ├── docs/                       # README images
 ├── packaging/
 │   └── PKGBUILD                # Arch package
+├── skills/
+│   └── thermo/SKILL.md         # Teaches coding agents the commands
 ├── scripts/
 │   └── install.sh              # Release build + install (or --uninstall) for the current user
 └── src/
-    ├── main.rs                 # CLI flags (--demo, --version, --help), tracing, Iced launch
+    ├── main.rs                 # Arguments, tracing, Iced launch
+    ├── cli.rs                  # The commands: status, set, mode, eco, fan
+    ├── skill.rs                # Installs the agent skill
     ├── config.rs               # XDG config.toml persistence + SecretStore trait & Keyring impl
     ├── domain.rs               # Thermostat, HvacState, ThermostatMode, EcoMode, FanState, TempUnit, conversions & deadband math
     ├── backend/
@@ -211,7 +216,8 @@ thermo/
     │   ├── oauth.rs            # Partner Connections URL builder, ephemeral 127.0.0.1 callback server, token exchange
     │   └── mock.rs             # Realistic simulated Nest thermostat backend for --demo & automated tests
     ├── state.rs                # App state machine, sync scheduler
-    ├── outbox.rs               # What to send to Google and when: quiet window, budget, retries
+    ├── outbox.rs               # What to send to Google and when: quiet window, order, retries
+    ├── limits.rs               # Request counts, shared between processes
     └── ui/
         ├── mod.rs
         ├── layout.rs           # Window size -> layout; the only place that knows about breakpoints
@@ -230,6 +236,13 @@ thermo/
 - `thermo` — Launch GUI normally (opens Setup Wizard if unconfigured, otherwise connects and loads thermostat).
 - `thermo --demo` — Launch GUI backed by the simulated in-memory Nest thermostat backend (two thermostats: `"Living Room"` and `"Upstairs"`).
 - `thermo --version` / `thermo --help` — Print version/help cleanly without opening a GUI window.
+- `thermo status`, `set`, `mode`, `eco`, `fan` — Read or change the thermostat without a window or a display, using the window's sign-in. `--json` for programs, `--thermostat` to choose one, `--demo` for simulated ones.
+  - **Same rules as the window:** a change goes through the `Outbox`, minus the quiet window, so order, "already set" and limits are the same.
+  - **Always a fresh reading before a change,** of that one thermostat. `status` may reuse a reading up to a minute old when it's too soon to take another, and says how old it is.
+  - **Never guesses:** with several thermostats a change must name one. A temperature out of range, too few or too many of them for the mode, or Eco being on (unless Settings allows leaving it) stops with an explanation instead of being adjusted.
+  - **Waits** up to 65 seconds for a limit, then fails with how long is left. It never retries by itself.
+  - **Exit status:** 0 done, 1 failed, 2 wrong arguments. Errors go to stderr. Their `code` in JSON doesn't change between versions.
+- `thermo skill show | install | uninstall` — The agent skill (`skills/thermo/SKILL.md`), built into the binary. Installed in `~/.agents/skills/thermo` and linked from `~/.claude/skills` if Claude Code is there. Never replaces a different skill.
 
 ---
 

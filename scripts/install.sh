@@ -13,6 +13,7 @@ PNG="${DATA_DIR}/icons/hicolor/256x256/apps/thermo.png"
 SVG="${DATA_DIR}/icons/hicolor/scalable/apps/thermo.svg"
 # Omarchy lays this folder over its own Papercraft icon set and draws the icon in the theme's colors.
 PAPERCRAFT="${HOME}/.config/omarchy/icons/papercraft/thermo.svg.tpl"
+SKILL="${HOME}/.agents/skills/thermo/SKILL.md"
 
 refresh_desktop() {
   # Redraws the icon set already in use; never picks a different one.
@@ -28,6 +29,9 @@ refresh_desktop() {
 case "${1:-}" in
   "") ;;
   --uninstall)
+    if [[ -f "${SKILL}" && -x "${BIN}" ]]; then
+      "${BIN}" skill uninstall || true
+    fi
     rm -f "${BIN}" "${DESKTOP}" "${PNG}" "${PAPERCRAFT}"
     refresh_desktop
     echo "Thermo is uninstalled. Your settings are still in ~/.config/thermo."
@@ -63,4 +67,12 @@ if command -v omarchy >/dev/null; then
 fi
 refresh_desktop
 
+# The agent skill is optional; once installed, keep it in step with the commands.
+if [[ -f "${SKILL}" ]]; then
+  "${BIN}" skill install || true
+fi
+
 echo "==> Done. Open Thermo from the app launcher, or run: thermo"
+if [[ ! -f "${SKILL}" ]]; then
+  echo "    To let your coding agents control the thermostat: thermo skill install"
+fi

@@ -12,103 +12,18 @@ use crate::domain::{
     EcoMode, FanState, FanTimerMode, MIN_DEADBAND_C, SetpointCommand, SetpointState, Thermostat,
     ThermostatCommand, ThermostatMode, clamp_range_for_unit,
 };
+use crate::limits::{Lane, Limits};
 use chrono::{DateTime, Duration, Utc};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 /// How long the user must stop changing things before anything is sent.
 pub const QUIET_MS: i64 = 1_500;
 /// A drag holds its change until let go. This covers a release that never arrives.
 const HELD_MS: i64 = 10_000;
-/// Google accepts 5 commands a minute and 100 an hour per thermostat, counting every app that uses
-/// the API. Stay under, so another app or a slow network doesn't get a command refused.
-pub const COMMANDS_PER_MINUTE: usize = 4;
-pub const COMMANDS_PER_HOUR: usize = 90;
-/// Google accepts 10 commands a minute per account, across all thermostats.
-const ACCOUNT_COMMANDS_PER_MINUTE: usize = 8;
-/// First and longest waits after Google refuses or can't be reached; each retry doubles.
-const FIRST_RETRY_SECS: u64 = 15;
-const LONGEST_RETRY_SECS: u64 = 60;
 /// A change older than this is dropped: heat that comes on much later is worse than none.
 pub const GIVE_UP_SECS: i64 = 300;
 /// Temperatures closer than this are the same setting, rounded differently.
 const SAME_TEMP_C: f64 = 0.05;
-
-/// Counts requests against a limit and backs off when refused.
-#[derive(Debug, Clone)]
-pub struct Lane {
-    per_minute: usize,
-    per_hour: usize,
-    sent: VecDeque<DateTime<Utc>>,
-    retry_secs: u64,
-    hold_until: Option<DateTime<Utc>>,
-    /// Whether the last failure was Google saying "too many requests".
-    limited: bool,
-}
-
-impl Lane {
-    pub fn new(per_minute: usize, per_hour: usize) -> Self {
-        Self {
-            per_minute,
-            per_hour,
-            sent: VecDeque::new(),
-            retry_secs: 0,
-            hold_until: None,
-            limited: false,
-        }
-    }
-
-    /// How long until the next request may go; zero when it may go now.
-    pub fn wait(&self, now: DateTime<Utc>) -> Duration {
-        let window = |limit: usize, span: Duration| {
-            let Some(first) = self.sent.len().checked_sub(limit).map(|i| self.sent[i]) else {
-                return Duration::zero();
-            };
-            // `min` keeps a clock set backwards from stretching the wait.
-            (first + span - now).min(span)
-        };
-        let hold = self.hold_until.map_or(Duration::zero(), |t| t - now);
-        hold.max(window(self.per_minute, Duration::seconds(60)))
-            .max(window(self.per_hour, Duration::seconds(3600)))
-            .max(Duration::zero())
-    }
-
-    pub fn is_ready(&self, now: DateTime<Utc>) -> bool {
-        self.wait(now).is_zero()
-    }
-
-    pub fn is_backing_off(&self) -> bool {
-        self.retry_secs > 0
-    }
-
-    pub fn is_limited(&self) -> bool {
-        self.limited
-    }
-
-    pub fn record(&mut self, now: DateTime<Utc>) {
-        let hour_ago = now - Duration::seconds(3600);
-        self.sent.retain(|t| (hour_ago..=now).contains(t));
-        self.sent.push_back(now);
-    }
-
-    pub fn succeeded(&mut self) {
-        self.retry_secs = 0;
-        self.hold_until = None;
-        self.limited = false;
-    }
-
-    /// Waits 15s, then 30s, then a minute at a time, or longer if Google asks for it.
-    pub fn failed(&mut self, now: DateTime<Utc>, error: &BackendError) {
-        self.retry_secs = (self.retry_secs * 2).clamp(FIRST_RETRY_SECS, LONGEST_RETRY_SECS);
-        let asked = match error {
-            BackendError::RateLimited {
-                retry_after_secs, ..
-            } => retry_after_secs.unwrap_or(0),
-            _ => 0,
-        };
-        self.limited = matches!(error, BackendError::RateLimited { .. });
-        self.hold_until = Some(now + Duration::seconds(self.retry_secs.max(asked) as i64));
-    }
-}
 
 /// What the user has asked for and Google has not yet confirmed.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -377,8 +292,7 @@ pub struct Outbox {
     pub quiet: Duration,
     queues: BTreeMap<String, Queue>,
     /// Outlives the queues: signing out doesn't reset Google's count.
-    lanes: BTreeMap<String, Lane>,
-    account: Lane,
+    pub limits: Limits,
     epoch: u64,
 }
 
@@ -387,8 +301,7 @@ impl Default for Outbox {
         Self {
             quiet: Duration::milliseconds(QUIET_MS),
             queues: BTreeMap::new(),
-            lanes: BTreeMap::new(),
-            account: Lane::new(ACCOUNT_COMMANDS_PER_MINUTE, usize::MAX),
+            limits: Limits::default(),
             epoch: 0,
         }
     }
@@ -482,12 +395,10 @@ impl Outbox {
                 queue.wish = Wish::default();
                 continue;
             };
-            let lane = self.lanes.entry(id.clone()).or_insert_with(new_lane);
-            if !lane.is_ready(now) || !self.account.is_ready(now) {
+            if !self.limits.command_wait(id, now).is_zero() {
                 continue;
             }
-            lane.record(now);
-            self.account.record(now);
+            self.limits.record_command(id, now);
             self.epoch += 1;
             queue.touched = self.epoch;
             queue.in_flight = Some(command);
@@ -511,7 +422,7 @@ impl Outbox {
         };
         self.epoch += 1;
         queue.touched = self.epoch;
-        let lane = self.lanes.entry(id.to_string()).or_insert_with(new_lane);
+        let lane = self.limits.thermostat(id);
         match result {
             Ok(()) => {
                 lane.succeeded();
@@ -573,11 +484,7 @@ impl Outbox {
         if queue.in_flight.is_some() {
             return Progress::Saving;
         }
-        let limit = self
-            .lanes
-            .get(id)
-            .map_or(Duration::zero(), |lane| lane.wait(now))
-            .max(self.account.wait(now));
+        let limit = self.limits.command_wait(id, now);
         // Shorter waits than this end before they could be read.
         if limit > queue.quiet_left(now, self.quiet) + Duration::seconds(1) {
             Progress::Waiting((limit.num_milliseconds() + 999) / 1000)
@@ -600,13 +507,17 @@ impl Outbox {
     /// Whether Google refused the last command to `id` for coming too soon.
     pub fn is_limited(&self, id: &str) -> bool {
         self.queues.get(id).is_some_and(|q| !q.is_idle())
-            && self.lanes.get(id).is_some_and(Lane::is_limited)
+            && self
+                .limits
+                .thermostats
+                .get(id)
+                .is_some_and(Lane::is_limited)
     }
 
     /// Whether a change is waiting because its last command got no proper answer.
     pub fn is_unreachable(&self) -> bool {
         self.queues.iter().any(|(id, q)| {
-            let lane = self.lanes.get(id);
+            let lane = self.limits.thermostats.get(id);
             !q.is_idle() && lane.is_some_and(|l| l.is_backing_off() && !l.is_limited())
         })
     }
@@ -628,10 +539,6 @@ impl Outbox {
     pub fn clear(&mut self) {
         self.queues.clear();
     }
-}
-
-fn new_lane() -> Lane {
-    Lane::new(COMMANDS_PER_MINUTE, COMMANDS_PER_HOUR)
 }
 
 /// What a thermostat looks like once it has carried out `command`.
@@ -666,6 +573,7 @@ mod tests {
     use super::*;
     use crate::backend::mock::MockBackend;
     use crate::domain::{TempUnit, step_temp_c};
+    use crate::limits::{COMMANDS_PER_HOUR, COMMANDS_PER_MINUTE};
 
     const ID: &str = "demo-living-room";
 

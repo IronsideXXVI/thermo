@@ -8,6 +8,7 @@ Control your Nest thermostat from the [Omarchy](https://omarchy.org) desktop. A 
 - **Everything your thermostat does.** Heat, Cool, Auto, Off, Eco, the fan timer, and homes with several thermostats.
 - **Fits any tile.** From a 200px square to an ultrawide. The controls rearrange themselves to suit.
 - **Private.** Thermo talks only to Google, with your own credentials, and keeps them in your system keyring. No other server, no tracking, and nothing running once you close the window.
+- **Works from the terminal, too.** A few plain commands for scripts, and a skill that teaches your coding agents to use them.
 - **At home on Omarchy.** Its icon follows your theme, and every action has a key.
 
 Thermo is unofficial. It isn't made or endorsed by Google.
@@ -77,9 +78,32 @@ Then enter the Device Access project ID, the OAuth client ID and the client secr
 | `Esc` | Close or go back |
 | `q` | Quit |
 
+## Commands and agents
+
+Without a command, `thermo` opens the window. These work without one, once you've signed in there:
+
+```bash
+thermo status
+thermo set 72
+thermo set 68 75
+thermo mode heat
+thermo eco on
+thermo fan 30m
+```
+
+`set` takes one temperature in Heat or Cool and two in Auto, in your own unit unless you add `F` or `C`. If you have several thermostats, choose one with `--thermostat "Upstairs"`. Add `--json` for output that's easy to parse, or `--demo` to practice on simulated thermostats. `thermo help` has the rest.
+
+To let your coding agents use them, install the [skill](skills/thermo/SKILL.md):
+
+```bash
+thermo skill install
+```
+
+It goes in `~/.agents/skills`, with a link for Claude Code. Then ask for things like "is the heat running?" or "make it two degrees warmer". Your agent can then change your real thermostat, so keep its permission prompts on if you want a say in each change. `thermo skill uninstall` removes it.
+
 ## Good to know
 
-- **Changes** show at once, but only your final choice is sent, 1.5 seconds after you stop. Google accepts 5 changes a minute and 100 an hour per thermostat; Thermo stays under both.
+- **Changes** show at once, but only your final choice is sent, 1.5 seconds after you stop. Google accepts 5 changes a minute and 100 an hour per thermostat; Thermo stays under both, counting the window and the commands together.
 - **Credentials** (client secret and Google tokens) live only in the system keyring. Everything else, such as your project ID and temperature unit, is in `~/.config/thermo/config.toml`.
 - **Personal use:** Google's [terms](https://developers.google.com/nest/device-access/tos) allow Device Access for personal use only.
 
