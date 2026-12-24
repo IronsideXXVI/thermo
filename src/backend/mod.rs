@@ -4,7 +4,7 @@ pub mod mock;
 pub mod oauth;
 pub mod sdm;
 
-use crate::domain::{EcoMode, FanTimerMode, Thermostat, ThermostatMode};
+use crate::domain::{EcoMode, FanTimerMode, Thermostat, ThermostatCommand, ThermostatMode};
 use async_trait::async_trait;
 use thiserror::Error;
 
@@ -88,5 +88,27 @@ pub trait ThermostatBackend: Send + Sync {
     /// Returns true if this backend is the built-in simulated Demo Mode.
     fn is_demo(&self) -> bool {
         false
+    }
+}
+
+/// Carries out one command.
+pub async fn send(
+    backend: &dyn ThermostatBackend,
+    id: &str,
+    command: ThermostatCommand,
+) -> Result<(), BackendError> {
+    match command {
+        ThermostatCommand::Mode(mode) => backend.set_mode(id, mode).await,
+        ThermostatCommand::Heat { heat_celsius } => backend.set_heat(id, heat_celsius).await,
+        ThermostatCommand::Cool { cool_celsius } => backend.set_cool(id, cool_celsius).await,
+        ThermostatCommand::Range {
+            heat_celsius,
+            cool_celsius,
+        } => backend.set_range(id, heat_celsius, cool_celsius).await,
+        ThermostatCommand::EcoMode(eco) => backend.set_eco_mode(id, eco).await,
+        ThermostatCommand::FanTimer {
+            timer_mode,
+            duration_secs,
+        } => backend.set_fan_timer(id, timer_mode, duration_secs).await,
     }
 }

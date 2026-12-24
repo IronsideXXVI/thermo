@@ -1,9 +1,12 @@
 //! Thermo — Native Linux desktop app for Google Nest Thermostat via the official SDM API.
 
 mod backend;
+mod cli;
 mod config;
 mod domain;
+mod limits;
 mod outbox;
+mod skill;
 mod state;
 mod ui;
 
@@ -12,24 +15,41 @@ use crate::state::{AppState, Message};
 use chrono::Utc;
 use clap::Parser;
 use iced::{Event, Size, Subscription, event, keyboard, time, window};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
-/// Native Linux desktop app for controlling Google Nest Thermostats via the official SDM API.
+/// Control your Nest thermostat. Without a command, opens the window.
 #[derive(Debug, Parser)]
 #[command(name = "thermo", version, about)]
 struct Cli {
-    /// Launch with simulated Nest thermostats (Living Room & Upstairs) without Google credentials.
-    #[arg(long)]
+    /// Use two simulated thermostats, without a Google account. Each run starts afresh.
+    #[arg(long, global = true)]
     demo: bool,
+
+    #[command(subcommand)]
+    command: Option<cli::Command>,
 }
 
-fn main() -> iced::Result {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_tracing();
+    if let Some(command) = cli.command {
+        // Commands report their own errors, once.
+        init_tracing("off");
+        return cli::run(command, cli.demo);
+    }
+    init_tracing("warn,thermo=info");
+    match open_window(cli.demo) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Thermo couldn’t open its window: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    let demo_mode = cli.demo;
+fn open_window(demo_mode: bool) -> iced::Result {
     let config = if demo_mode {
         AppConfig::default()
     } else {
@@ -79,10 +99,10 @@ fn main() -> iced::Result {
     .run()
 }
 
-fn init_tracing() {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,thermo=info"));
+fn init_tracing(default: &str) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
     let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .with_target(false)
         .try_init();

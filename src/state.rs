@@ -7,17 +7,18 @@ use crate::backend::oauth::{
     exchange_auth_code, generate_csrf_state, wait_for_oauth_callback,
 };
 use crate::backend::sdm::{SdmClient, SdmClientConfig};
-use crate::backend::{BackendError, ThermostatBackend};
+use crate::backend::{BackendError, ThermostatBackend, send};
 use crate::config::{
     AppConfig, DEFAULT_OAUTH_PORT, MAX_POLL_INTERVAL_SECS, MIN_POLL_INTERVAL_SECS, SecretStore,
     StoredSecrets,
 };
 use crate::domain::{
     EcoMode, FanTimerMode, SetpointCommand, TempUnit, TempUnitPreference, Thermostat,
-    ThermostatCommand, ThermostatMode, clamp_fan_duration_secs, clamp_range_for_unit, format_temp,
+    ThermostatMode, clamp_fan_duration_secs, clamp_range_for_unit, format_temp,
     snap_to_unit_step_c, step_temp_c,
 };
-use crate::outbox::{Lane, Outbox, Outcome, Progress, Wish, is_transient};
+use crate::limits::Ledger;
+use crate::outbox::{Outbox, Outcome, Progress, Wish, is_transient};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use iced::{Task, clipboard};
 use std::sync::Arc;
@@ -29,8 +30,6 @@ use tracing::{debug, info, warn};
 pub const POST_WRITE_VERIFY_MS: u64 = 1_500;
 /// Minimum polling interval when the Thermo window is unfocused.
 pub const UNFOCUSED_POLL_FLOOR_SECS: u64 = 60;
-/// Google accepts 5 list requests a minute; polls and manual refreshes share this many.
-pub const REFRESHES_PER_MINUTE: usize = 4;
 /// How long an informational notice stays up before clearing itself.
 pub const INFO_BANNER_SECS: i64 = 4;
 /// Longest the window stays open, unasked, for a change on its way to the thermostat.
@@ -281,7 +280,8 @@ pub struct AppState {
     pub is_loading: bool,
     pub is_syncing: bool,
     pub outbox: Outbox,
-    refreshes: Lane,
+    /// Shares request counts with the `thermo` commands.
+    ledger: Ledger,
     pub last_synced_at: Option<DateTime<Utc>>,
     /// Last time a poll was attempted, successful or not, so failures wait their turn too.
     pub last_attempt_at: Option<DateTime<Utc>>,
@@ -373,6 +373,7 @@ impl AppState {
                         app_cancel,
                     );
                     state.banner = keyring_banner;
+                    state.ledger = Ledger::shared();
                     let task = state.fetch_all_devices();
                     return (state, task);
                 }
@@ -404,6 +405,7 @@ impl AppState {
             app_cancel,
         );
         state.banner = keyring_banner;
+        state.ledger = Ledger::shared();
         (state, Task::none())
     }
 
@@ -433,7 +435,7 @@ impl AppState {
             is_loading: false,
             is_syncing: false,
             outbox: Outbox::default(),
-            refreshes: Lane::new(REFRESHES_PER_MINUTE, usize::MAX),
+            ledger: Ledger::private(),
             last_synced_at: None,
             last_attempt_at: None,
             needs_reauth: false,
@@ -785,7 +787,7 @@ impl AppState {
                 if self.backend.is_none() || self.is_syncing {
                     return Task::none();
                 }
-                let wait = self.refreshes.wait(Utc::now());
+                let wait = self.outbox.limits.lists.wait(Utc::now());
                 if wait > ChronoDuration::zero() {
                     let secs = wait.num_seconds() + 1;
                     self.banner = Some(StatusBanner::info(format!(
@@ -829,7 +831,7 @@ impl AppState {
             Message::PostWriteVerify(generation, device_id) => {
                 if generation != self.verify_generation
                     || self.is_saving()
-                    || !self.refreshes.is_ready(Utc::now())
+                    || !self.outbox.limits.lists.is_ready(Utc::now())
                 {
                     return Task::none();
                 }
@@ -964,7 +966,7 @@ impl AppState {
             || self.is_syncing
             || self.is_saving()
             || self.needs_reauth
-            || !self.refreshes.is_ready(now)
+            || !self.outbox.limits.lists.is_ready(now)
         {
             return Task::none();
         }
@@ -976,7 +978,7 @@ impl AppState {
         };
         let elapsed = now.signed_duration_since(last).num_seconds();
         let due = elapsed >= self.effective_poll_interval_secs() as i64;
-        if self.screen == Screen::Main && (due || self.refreshes.is_backing_off()) {
+        if self.screen == Screen::Main && (due || self.outbox.limits.lists.is_backing_off()) {
             return self.fetch_all_devices();
         }
         Task::none()
@@ -1152,7 +1154,7 @@ impl AppState {
         }
         self.is_syncing = true;
         self.last_attempt_at = Some(Utc::now());
-        self.refreshes.record(Utc::now());
+        self.with_limits(|outbox| outbox.limits.lists.record(Utc::now()));
         let ticket = self.ticket();
         let cancel = self.app_cancel.clone();
 
@@ -1174,6 +1176,7 @@ impl AppState {
         };
         self.is_syncing = true;
         self.last_attempt_at = Some(Utc::now());
+        self.with_limits(|outbox| outbox.limits.gets.record(Utc::now()));
         let ticket = self.ticket();
         let cancel = self.app_cancel.clone();
 
@@ -1204,7 +1207,7 @@ impl AppState {
             Ok(devices) => {
                 let now = Utc::now();
                 self.last_synced_at = Some(now);
-                self.refreshes.succeeded();
+                self.with_limits(|outbox| outbox.limits.lists.succeeded());
                 self.clear_problem();
 
                 // Preserve selected device if still present, otherwise pick first.
@@ -1247,7 +1250,7 @@ impl AppState {
             Ok(updated) => {
                 let now = Utc::now();
                 self.last_synced_at = Some(now);
-                self.refreshes.succeeded();
+                self.with_limits(|outbox| outbox.limits.lists.succeeded());
                 self.clear_problem();
                 let updated = self.outbox.confirm(updated, ticket.epoch, now);
                 if let Some(existing) = self.devices.iter_mut().find(|d| d.id == updated.id) {
@@ -1382,6 +1385,18 @@ impl AppState {
         self.send_after_quiet()
     }
 
+    /// Uses the outbox with request counts that are current across processes. The demo has nobody
+    /// to share with.
+    fn with_limits<T>(&mut self, act: impl FnOnce(&mut Outbox) -> T) -> T {
+        if self.is_demo() {
+            return act(&mut self.outbox);
+        }
+        let entry = self.ledger.open(&mut self.outbox.limits);
+        let result = act(&mut self.outbox);
+        entry.save(&self.outbox.limits);
+        result
+    }
+
     /// Redraws every thermostat from what is confirmed and what is wished for.
     fn show_all(&mut self) {
         for device in &mut self.devices {
@@ -1414,7 +1429,7 @@ impl AppState {
         let Some(backend) = self.backend.clone() else {
             return Task::none();
         };
-        let due = self.outbox.take_due(Utc::now());
+        let due = self.with_limits(|outbox| outbox.take_due(Utc::now()));
         self.show_all();
         let session = self.session;
         Task::batch(due.into_iter().map(|(device_id, command)| {
@@ -1500,7 +1515,7 @@ impl AppState {
         result: Result<(), BackendError>,
     ) -> Task<Message> {
         let now = Utc::now();
-        let outcome = self.outbox.finish(&device_id, now, &result);
+        let outcome = self.with_limits(|outbox| outbox.finish(&device_id, now, &result));
         self.show_all();
         match result {
             Ok(()) => self.clear_problem(),
@@ -1517,7 +1532,7 @@ impl AppState {
             Outcome::Pending => self.send_due(),
             // Read it back shortly, once Google has caught up.
             Outcome::Settled => self.verify_soon(device_id),
-            Outcome::Rejected if self.refreshes.is_ready(now) => {
+            Outcome::Rejected if self.outbox.limits.lists.is_ready(now) => {
                 self.fetch_single_device(device_id)
             }
             Outcome::Rejected => Task::none(),
@@ -1611,7 +1626,7 @@ impl AppState {
     fn refresh_failed(&mut self, err: BackendError) {
         let now = Utc::now();
         if is_transient(&err) && !matches!(err, BackendError::Network(_)) {
-            self.refreshes.failed(now, &err);
+            self.with_limits(|outbox| outbox.limits.lists.failed(now, &err));
         }
         if matches!(err, BackendError::RateLimited { .. }) {
             warn!("Google refused a refresh for coming too soon");
@@ -1633,8 +1648,8 @@ impl AppState {
                 "Google asked Thermo to slow down. Your change is safe and will be sent in {secs}s."
             )),
             Some(_) => return,
-            None if self.devices.is_empty() && self.refreshes.is_limited() => {
-                let secs = self.refreshes.wait(now).num_seconds() + 1;
+            None if self.devices.is_empty() && self.outbox.limits.lists.is_limited() => {
+                let secs = self.outbox.limits.lists.wait(now).num_seconds() + 1;
                 Some(format!(
                     "Google asked Thermo to slow down. Trying again in {secs}s."
                 ))
@@ -1808,27 +1823,6 @@ fn differs(a: f64, b: f64) -> bool {
     (a - b).abs() > 1e-4
 }
 
-async fn send(
-    backend: &dyn ThermostatBackend,
-    id: &str,
-    command: ThermostatCommand,
-) -> Result<(), BackendError> {
-    match command {
-        ThermostatCommand::Mode(mode) => backend.set_mode(id, mode).await,
-        ThermostatCommand::Heat { heat_celsius } => backend.set_heat(id, heat_celsius).await,
-        ThermostatCommand::Cool { cool_celsius } => backend.set_cool(id, cool_celsius).await,
-        ThermostatCommand::Range {
-            heat_celsius,
-            cool_celsius,
-        } => backend.set_range(id, heat_celsius, cool_celsius).await,
-        ThermostatCommand::EcoMode(eco) => backend.set_eco_mode(id, eco).await,
-        ThermostatCommand::FanTimer {
-            timer_mode,
-            duration_secs,
-        } => backend.set_fan_timer(id, timer_mode, duration_secs).await,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1984,7 +1978,7 @@ mod tests {
     #[tokio::test]
     async fn refreshing_by_hand_stops_short_of_googles_limit() {
         let (mut state, _) = test_state_with_mock();
-        for _ in 0..REFRESHES_PER_MINUTE {
+        for _ in 0..crate::limits::LISTS_PER_MINUTE {
             let task = state.update(Message::RefreshNow);
             assert!(state.is_syncing);
             drive(&mut state, task).await;
@@ -2077,6 +2071,35 @@ mod tests {
     fn shown_heat(state: &AppState) -> String {
         let device = state.active_thermostat().unwrap();
         format_temp(device.effective_heat_c(), TempUnit::Fahrenheit)
+    }
+
+    #[tokio::test]
+    async fn the_window_and_the_commands_share_one_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("limits.json"));
+        let (mut state, _) = test_state_with_mock();
+        let real = Arc::new(MockBackend::posing_as_real());
+        state.backend = Some(real.clone());
+        state.ledger = ledger.clone();
+
+        // Commands use up the minute.
+        let mut limits = crate::limits::Limits::default();
+        let entry = ledger.open(&mut limits);
+        for _ in 0..crate::limits::COMMANDS_PER_MINUTE {
+            limits.record_command("demo-living-room", Utc::now());
+        }
+        entry.save(&limits);
+
+        let task = nudge(&mut state, 1);
+        drive(&mut state, task).await;
+        assert_eq!(real.command_count(), 0);
+        state.now = Utc::now();
+        assert!(state.status_label().unwrap().starts_with("Sending in"));
+
+        // And the window's own requests count for the commands.
+        let _ = state.fetch_all_devices();
+        drop(ledger.open(&mut limits));
+        assert_ne!(limits.lists, crate::limits::Limits::default().lists);
     }
 
     #[tokio::test]
