@@ -20,6 +20,7 @@ pub struct MockBackend {
     get_count: Arc<AtomicUsize>,
     list_count: Arc<AtomicUsize>,
     simulate_drift: bool,
+    is_demo: bool,
     injected_error: Arc<RwLock<Option<BackendError>>>,
 }
 
@@ -43,6 +44,15 @@ impl MockBackend {
         Self::with_devices(Self::default_demo_devices(), false)
     }
 
+    /// Passes for a real account, for what the app does differently in the demo.
+    #[cfg(test)]
+    pub fn posing_as_real() -> Self {
+        Self {
+            is_demo: false,
+            ..Self::new_deterministic()
+        }
+    }
+
     /// Creates a mock backend initialized with custom thermostats.
     pub fn with_devices(devices: Vec<Thermostat>, simulate_drift: bool) -> Self {
         Self {
@@ -51,6 +61,7 @@ impl MockBackend {
             get_count: Arc::new(AtomicUsize::new(0)),
             list_count: Arc::new(AtomicUsize::new(0)),
             simulate_drift,
+            is_demo: true,
             injected_error: Arc::new(RwLock::new(None)),
         }
     }
@@ -128,6 +139,12 @@ impl MockBackend {
     #[cfg(test)]
     pub fn command_count(&self) -> usize {
         self.command_count.load(Ordering::SeqCst)
+    }
+
+    /// Number of times every thermostat was read at once.
+    #[cfg(test)]
+    pub fn list_count(&self) -> usize {
+        self.list_count.load(Ordering::SeqCst)
     }
 
     /// Set a device's connectivity status (useful for testing offline UI/guardrails).
@@ -418,7 +435,7 @@ impl ThermostatBackend for MockBackend {
     }
 
     fn is_demo(&self) -> bool {
-        true
+        self.is_demo
     }
 }
 
