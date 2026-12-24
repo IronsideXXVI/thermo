@@ -1,0 +1,31 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo lockfile (kept committed for binary crates; remove comment if workspace changes)
+# Cargo.lock
+
+# Secrets & local runtime configs (NEVER commit credentials)
+*client secret*/
+.env
+.env.*
+*.secret
+*.key
+*.pem
+credentials.json
+client_secret*.json
+tokens.json
+config.local.toml
+
+# OS / Editor files
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Temporary previews / logs
+*.log
+*_preview.png

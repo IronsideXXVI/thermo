@@ -1,0 +1,42 @@
+# Maintainer: IronsideXXVI
+
+pkgname=thermo
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Control your Nest thermostat from the desktop'
+arch=('x86_64' 'aarch64')
+url='https://github.com/IronsideXXVI/thermo'
+license=('MIT' 'OFL-1.1')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxkbcommon' 'org.freedesktop.secrets' 'wayland' 'xdg-utils')
+makedepends=('cargo')
+options=('!debug' '!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Run updpkgsums once the release is tagged.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  # Keep the builder's own paths out of the binary.
+  export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$srcdir=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/thermo "$pkgdir/usr/bin/thermo"
+  sed 's|__THERMO_BIN__|thermo|' assets/thermo.desktop |
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/thermo.desktop"
+  install -Dm644 assets/thermo.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/thermo.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 assets/fonts/LICENSE-OFL.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-OFL.txt"
+}

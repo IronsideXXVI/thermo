@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Thermo
+Comment=Control your Nest thermostat
+Exec=__THERMO_BIN__
+Icon=thermo
+Terminal=false
+Categories=Utility;
+Keywords=nest;thermostat;hvac;climate;temperature;
+StartupNotify=true
+StartupWMClass=thermo
